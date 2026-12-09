@@ -1,4 +1,5 @@
-from fastapi import FastAPI, UploadFile, File
+from fastapi 
+import FastAPI, UploadFile, File
 import uvicorn
 import os
 

@@ -1,151 +1,245 @@
 #!/usr/bin/env python3
+"""MUSE English-only Faster-Whisper speech-to-text service."""
 
-import os
 import io
+import os
+import site
 import time
 import wave
-import numpy as np
+from pathlib import Path
 
+import numpy as np
+import uvicorn
 from fastapi import FastAPI, File, UploadFile
 from fastapi.responses import JSONResponse
-import uvicorn
-
 from faster_whisper import WhisperModel
 
+# CUDA DLL configuration
+site_packages = Path(site.getusersitepackages())
 
-app = FastAPI(title="MUSE faster-whisper Server")
+cuda_dirs = [
+    site_packages / "nvidia/cublas/bin",
+    site_packages / "nvidia/cuda_runtime/bin",
+    site_packages / "nvidia/cuda_nvrtc/bin",
+    site_packages / "ctranslate2",
+]
+
+dll_handles = []
+
+if hasattr(os, "add_dll_directory"):
+    for directory in cuda_dirs:
+        if directory.exists():
+            dll_handles.append(
+                os.add_dll_directory(str(directory))
+            )
+
+app = FastAPI(title="MUSE English Whisper")
 
 MODEL_SIZE = "small.en"
+SAMPLE_RATE = 16000
+MIN_AUDIO_SECONDS = 0.25
 
 
-# ==========================================
-# LOAD WHISPER MODEL
-# ==========================================
-
-def init_whisper_model():
+def load_model():
 
     try:
-        print("[Whisper] Checking NVIDIA GPU...")
+        print(f"[Whisper] Loading {MODEL_SIZE} on CUDA...")
 
-        test_model = WhisperModel(
+        candidate = WhisperModel(
             MODEL_SIZE,
             device="cuda",
             compute_type="float16"
         )
 
-        dummy = np.zeros(16000, dtype=np.float32)
-        list(test_model.transcribe(dummy, beam_size=1)[0])
+        # Warm up model
+        list(candidate.transcribe(
+            np.zeros(SAMPLE_RATE, dtype=np.float32),
+            language="en",
+            beam_size=1,
+            vad_filter=False
+        )[0])
 
-        print("[Whisper] NVIDIA GPU acceleration enabled!")
+        print("[Whisper] CUDA ready (float16)")
 
-        return test_model, "cuda", "float16"
+        return candidate, "cuda", "float16"
 
-    except Exception as e:
+    except Exception as exc:
 
-        print("[Whisper] GPU unavailable:", e)
-        print("[Whisper] Switching to CPU...")
+        print("[Whisper] CUDA unavailable:", repr(exc))
+        print("[Whisper] Loading CPU int8 fallback...")
 
-        cpu_model = WhisperModel(
+        candidate = WhisperModel(
             MODEL_SIZE,
             device="cpu",
             compute_type="int8",
             cpu_threads=6
         )
 
-        print("[Whisper] CPU model loaded!")
+        print("[Whisper] CPU fallback ready")
 
-        return cpu_model, "cpu", "int8"
-
-
-model, device_name, compute_type = init_whisper_model()
+        return candidate, "cpu", "int8"
 
 
-# ==========================================
-# TRANSCRIPTION
-# ==========================================
+model, device_name, compute_type = load_model()
+
+
+@app.get("/")
+def health():
+
+    return {
+        "status": "ok",
+        "service": "MUSE English Whisper",
+        "model": MODEL_SIZE,
+        "device": device_name,
+        "compute_type": compute_type
+    }
+
 
 @app.post("/transcribe")
-async def transcribe_audio(file: UploadFile = File(...)):
+async def transcribe(file: UploadFile = File(...)):
 
-    start_time = time.time()
+    started = time.perf_counter()
 
     try:
 
         content = await file.read()
 
-        if len(content) < 44:
+        if not content:
             return JSONResponse(
-                content={"text": "", "error": "Audio too small"}
+                status_code=400,
+                content={
+                    "text": "",
+                    "error": "Empty upload"
+                }
             )
 
         # Read WAV file
-
         with wave.open(io.BytesIO(content), "rb") as wf:
 
             channels = wf.getnchannels()
-            sample_width = wf.getsampwidth()
-            sample_rate = wf.getframerate()
+            width = wf.getsampwidth()
+            rate = wf.getframerate()
             frames = wf.getnframes()
 
-            raw_audio = wf.readframes(frames)
+            raw = wf.readframes(frames)
 
-        duration = frames / sample_rate
+        # Validate audio format
+        if width != 2 or rate != SAMPLE_RATE or channels < 1:
 
-        print("\n" + "=" * 50)
-        print(f"[AUDIO] Duration: {duration:.2f} seconds")
-        print(f"[AUDIO] Channels: {channels}")
-        print(f"[AUDIO] Sample rate: {sample_rate}")
-        print(f"[AUDIO] Bit depth: {sample_width * 8}")
-
-        # Convert audio to float32
-
-        if sample_width == 2:
-
-            audio = (
-                np.frombuffer(raw_audio, dtype=np.int16)
-                .astype(np.float32) / 32768.0
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "text": "",
+                    "error": (
+                        f"Expected 16-bit PCM at 16000 Hz; "
+                        f"received channels={channels}, "
+                        f"width={width}, rate={rate}"
+                    )
+                }
             )
 
-        else:
-            raise ValueError("Expected 16-bit PCM audio")
-
-        # Convert stereo to mono if necessary
+        audio_i16 = np.frombuffer(raw, dtype="<i2")
 
         if channels > 1:
-            audio = audio.reshape(-1, channels).mean(axis=1)
 
-        # Check audio levels
+            if audio_i16.size % channels:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "text": "",
+                        "error": "Invalid multichannel PCM length"
+                    }
+                )
 
-        peak = float(np.max(np.abs(audio)))
-        rms = float(np.sqrt(np.mean(audio ** 2)))
+            audio_i16 = (
+                audio_i16.reshape(-1, channels)
+                .mean(axis=1)
+                .astype(np.int16)
+            )
 
-        print(f"[AUDIO] Peak level: {peak:.4f}")
-        print(f"[AUDIO] RMS level: {rms:.4f}")
+        # Convert to float audio
+        audio = audio_i16.astype(np.float32) / 32768.0
 
-        if peak < 0.003:
-            print("[WARNING] Audio level is extremely low!")
+        duration = len(audio) / SAMPLE_RATE
 
-        # ==================================
-        # WHISPER TRANSCRIPTION
-        # ==================================
+        if duration < MIN_AUDIO_SECONDS:
 
+            return {
+                "text": "",
+                "error": "Recording too short",
+                "duration_seconds": round(duration, 2)
+            }
+
+        # Microphone diagnostics
+        rms = float(
+            np.sqrt(np.mean(np.square(audio)))
+        ) if audio.size else 0.0
+
+        peak = float(
+            np.max(np.abs(audio))
+        ) if audio.size else 0.0
+
+        rms_db = 20.0 * np.log10(max(rms, 1e-8))
+
+        print(
+            f"[STT INPUT] {duration:.2f}s | "
+            f"{len(content)} WAV bytes | "
+            f"RMS={rms:.5f} ({rms_db:.1f} dBFS) | "
+            f"peak={peak:.5f}"
+        )
+
+        # Detect extremely quiet audio
+        if peak < 0.001 or rms < 0.00015:
+
+            elapsed = int(
+                (time.perf_counter() - started) * 1000
+            )
+
+            print("[STT] Audio level extremely low")
+
+            return {
+                "text": "",
+                "language": "en",
+                "duration_ms": elapsed,
+                "duration_seconds": round(duration, 2),
+                "rms": round(rms, 6),
+                "peak": round(peak, 6),
+                "error": "Audio level too low"
+            }
+
+        # Gentle gain correction for quiet recordings
+        if 0.00015 <= rms < 0.035:
+
+            gain = min(
+                4.0,
+                0.08 / max(rms, 1e-8)
+            )
+
+            audio = np.clip(
+                audio * gain,
+                -1.0,
+                1.0
+            )
+
+            print(
+                f"[STT] Applied quiet-audio gain: {gain:.2f}x"
+            )
+
+        # English-only transcription
+        # VAD disabled during microphone diagnosis
         segments, info = model.transcribe(
 
             audio,
 
             language="en",
 
-            beam_size=5,
-            best_of=5,
+            beam_size=3,
+
+            best_of=3,
 
             temperature=0.0,
 
-            vad_filter=True,
-
-            vad_parameters={
-                "min_silence_duration_ms": 400,
-                "speech_pad_ms": 300
-            },
+            vad_filter=False,
 
             condition_on_previous_text=False,
 
@@ -156,75 +250,71 @@ async def transcribe_audio(file: UploadFile = File(...)):
             compression_ratio_threshold=2.4
         )
 
-        transcription = " ".join(
+        segment_list = list(segments)
+
+        text = " ".join(
             segment.text.strip()
-            for segment in segments
+            for segment in segment_list
         ).strip()
 
-        # ==================================
-        # RESULT
-        # ==================================
+        elapsed = int(
+            (time.perf_counter() - started) * 1000
+        )
 
-        elapsed = int((time.time() - start_time) * 1000)
+        print(
+            f"[STT RESULT] {elapsed} ms | "
+            f"language=en | "
+            f"language_probability="
+            f"{getattr(info, 'language_probability', 0):.2f} | "
+            f"segments={len(segment_list)} | "
+            f"text={text!r}"
+        )
 
-        print(f"[RESULT] {transcription}")
-        print(f"[TIME] {elapsed} ms")
-        print("=" * 50)
+        return {
+            "text": text,
+            "language": "en",
+            "duration_ms": elapsed,
+            "duration_seconds": round(duration, 2),
+            "rms": round(rms, 6),
+            "peak": round(peak, 6),
+            "segments": len(segment_list)
+        }
+
+    except wave.Error as exc:
+
+        print("[STT WAV ERROR]", repr(exc))
 
         return JSONResponse(
+            status_code=400,
             content={
-                "text": transcription,
-                "duration_ms": elapsed
+                "text": "",
+                "error": f"Invalid WAV: {exc}"
             }
         )
 
-    except Exception as e:
+    except Exception as exc:
 
-        print("[STT ERROR]", e)
-
-        import traceback
-        traceback.print_exc()
+        print("[STT ERROR]", repr(exc))
 
         return JSONResponse(
             status_code=500,
             content={
                 "text": "",
-                "error": str(e)
+                "error": str(exc)
             }
         )
 
 
-# ==========================================
-# HEALTH CHECK
-# ==========================================
-
-@app.get("/")
-def health_check():
-
-    return {
-        "status": "ok",
-        "service": "MUSE Whisper Server",
-        "model": MODEL_SIZE,
-        "device": device_name,
-        "compute_type": compute_type
-    }
-
-
-# ==========================================
-# START SERVER
-# ==========================================
-
 if __name__ == "__main__":
 
-    print("\n==========================================")
-    print("       MUSE WHISPER SERVER ONLINE")
-    print("==========================================")
-
-    print("Device:", device_name)
-    print("Model:", MODEL_SIZE)
+    print(
+        f"[Whisper] Starting on 0.0.0.0:9000 | "
+        f"{MODEL_SIZE} | {device_name}/{compute_type}"
+    )
 
     uvicorn.run(
         app,
         host="0.0.0.0",
-        port=9000
+        port=9000,
+        log_level="info"
     )
